@@ -11,7 +11,20 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path(os.environ.get("OUTPUT_DIR", "./output")) / "jobstore.db"
+
+def _default_output_dir() -> str:
+    """Same output directory as every other module (config.yaml → runtime.output_dir).
+    The OUTPUT_DIR environment variable still overrides it for compatibility."""
+    if os.environ.get("OUTPUT_DIR"):
+        return os.environ["OUTPUT_DIR"]
+    try:
+        from settings import cfg
+        return cfg.runtime.output_dir
+    except Exception:
+        return "./output"
+
+
+DB_PATH = Path(_default_output_dir()) / "jobstore.db"
 
 
 def _connect() -> sqlite3.Connection:
@@ -61,6 +74,8 @@ def init_db():
             ("output_dirs", "TEXT DEFAULT ''"),   # JSON list of additional output paths
             ("language",    "TEXT DEFAULT ''"),
             ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("attempts",    "INTEGER NOT NULL DEFAULT 0"),   # automatic start attempts
+            ("heartbeat_at", "TEXT DEFAULT ''"),             # last worker sign of life
         ]:
             try:
                 con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {definition}")
@@ -99,20 +114,71 @@ def submit_job(
 def claim_next_job() -> dict | None:
     """Atomically claim the next queued job.
     Picks highest priority first; ties broken by creation time (FIFO).
+    Increments the job's automatic attempt counter.
     """
-    with _connect() as con:
+    con = _connect()
+    try:
+        con.execute("BEGIN IMMEDIATE")   # write lock: SELECT + UPDATE are atomic
         row = con.execute("""
             SELECT * FROM jobs WHERE status = 'queued'
             ORDER BY priority DESC, created_at ASC LIMIT 1
         """).fetchone()
         if not row:
+            con.rollback()
             return None
         now = datetime.now().isoformat(timespec="seconds")
         con.execute("""
-            UPDATE jobs SET status='running', updated_at=? WHERE id=?
-        """, (now, row["id"]))
+            UPDATE jobs SET status='running', attempts=attempts+1,
+                            heartbeat_at=?, updated_at=?
+            WHERE id=?
+        """, (now, now, row["id"]))
         con.commit()
-    return dict(row)
+    finally:
+        con.close()
+    job = dict(row)
+    job["attempts"] = (job.get("attempts") or 0) + 1
+    return job
+
+
+def heartbeat(job_id: str):
+    """Record that the worker is still alive and working on this job."""
+    now = datetime.now().isoformat(timespec="seconds")
+    with _connect() as con:
+        con.execute(
+            "UPDATE jobs SET heartbeat_at=? WHERE id=? AND status='running'",
+            (now, job_id),
+        )
+        con.commit()
+
+
+def requeue_or_fail(job_id: str, reason: str, max_attempts: int) -> str:
+    """
+    Put an interrupted 'running' job back into the queue — unless it has
+    already been started max_attempts times, in which case it is marked as
+    error. Prevents endless crash/requeue loops on files that kill the worker.
+    Returns the new status ('queued', 'error' or '' if job not found).
+    """
+    now = datetime.now().isoformat(timespec="seconds")
+    with _connect() as con:
+        row = con.execute("SELECT attempts FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            return ""
+        attempts = row["attempts"] or 0
+        if attempts >= max_attempts:
+            con.execute("""
+                UPDATE jobs SET status='error', message='Failed',
+                       error=?, updated_at=?
+                WHERE id=?
+            """, (f"{reason} — giving up after {attempts} attempt(s)", now, job_id))
+            new_status = "error"
+        else:
+            con.execute("""
+                UPDATE jobs SET status='queued', step=0, message=?, updated_at=?
+                WHERE id=?
+            """, (f"{reason} — requeued (attempt {attempts}/{max_attempts})", now, job_id))
+            new_status = "queued"
+        con.commit()
+    return new_status
 
 
 def update_job(job_id: str, status: str, step: int = 0, total: int = 5,
@@ -192,20 +258,18 @@ def retry_job(job_id: str, max_retries: int = 3) -> tuple[bool, str]:
         con.execute("""
             UPDATE jobs
             SET status='queued', step=0, message='Retry attempt', error='',
-                retry_count=retry_count+1, updated_at=?
+                retry_count=retry_count+1, attempts=0, updated_at=?
             WHERE id=?
         """, (now, job_id))
         con.commit()
     return True, f"Retry {retry_count + 1}/{max_retries} queued"
 
 
-def reset_stale_jobs():
-    """Reset any jobs stuck in 'running' state (e.g. after a crash)."""
-    now = datetime.now().isoformat(timespec="seconds")
+def reset_stale_jobs(max_attempts: int = 3):
+    """Reset jobs stuck in 'running' state (e.g. after a crash).
+    Jobs that already used up max_attempts are marked as error instead."""
     with _connect() as con:
-        con.execute("""
-            UPDATE jobs SET status='queued', step=0,
-            message='Requeued after restart', updated_at=?
-            WHERE status='running'
-        """, (now,))
-        con.commit()
+        ids = [r["id"] for r in con.execute(
+            "SELECT id FROM jobs WHERE status='running'").fetchall()]
+    for job_id in ids:
+        requeue_or_fail(job_id, "Interrupted by worker restart", max_attempts)

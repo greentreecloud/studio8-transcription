@@ -84,14 +84,25 @@ class Runtime:
     batch_poll_interval: int = 10
     worker_poll: int = 3
     update_branch: str = "main"
+    # GitHub repository ("owner/name") used for update checks and update.sh.
+    # Empty = derived from the git remote "origin" of the install directory.
+    update_repo: str = ""
     staging_copy_max_gb: float = 5.0
+    # Maximum size of a manual upload via the web GUI (GB)
+    max_upload_gb: float = 20.0
 
 
 @dataclass
 class Watchdog:
     poll_interval: int = 30
-    stuck_job_timeout: int = 3600
+    # Seconds without a worker heartbeat before a running job is considered stuck.
+    # The worker sends a heartbeat every 30 s while a job runs, so long files
+    # no longer trigger this — only a dead or frozen worker does.
+    stuck_job_timeout: int = 600
     staging_max_age_hours: int = 24
+    # How often a job may be started automatically (after crashes / stuck
+    # detection) before it is marked as error instead of being requeued.
+    max_attempts: int = 3
 
 
 @dataclass
@@ -119,7 +130,7 @@ class Transcript:
 
 @dataclass
 class Config:
-    version: str = "1.0.0"
+    version: str = "1.0.1"
     branding: Branding = field(default_factory=Branding)
     colors: Colors = field(default_factory=Colors)
     model: Model = field(default_factory=Model)
@@ -166,6 +177,30 @@ def load_config() -> Config:
     except Exception as e:
         print(f"[settings] Warning: could not load {CONFIG_PATH}: {e} — using defaults")
     return config
+
+
+def normalize_version(v: str) -> str:
+    """'v1.0.1' / '1.0.1\n' → '1.0.1' so tags and config versions compare equal."""
+    return str(v or "").strip().lstrip("vV")
+
+
+def update_repo() -> str:
+    """GitHub 'owner/name' for update checks: config value, else git remote origin."""
+    if cfg.runtime.update_repo:
+        return cfg.runtime.update_repo.strip()
+    import re
+    import subprocess
+    try:
+        url = subprocess.run(
+            ["git", "-C", str(Path(__file__).parent), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return ""
 
 
 # Singleton — imported by all other modules

@@ -9,7 +9,7 @@
 #   sudo systemctl restart transcription-watchdog
 # ────────────────────────────────────────────────────────────────────
 
-version: "1.0.0"
+version: "1.0.1"
 
 
 # ── Runtime ───────────────────────────────────────────────────────────────────
@@ -32,11 +32,18 @@ runtime:
   # Change to "dev/v1.0" on development machines
   update_branch: "main"
 
+  # GitHub repository ("owner/name") for update checks and update.sh.
+  # Leave empty to use the git remote "origin" of the install directory.
+  update_repo: ""
+
   # Files larger than this (in GB) are never copied into the staging
   # directory — the worker reads them directly from the source path instead.
   # Prevents the watchfolder process from stalling on huge media files
   # (e.g. a 64 GB MXF over a slow network share).
   staging_copy_max_gb: 5.0
+
+  # Maximum size of a manual upload via the web GUI (GB)
+  max_upload_gb: 20.0
 
 
 # ── Branding ─────────────────────────────────────────────────────────────────
@@ -113,9 +120,14 @@ watchdog:
   # Seconds between health checks
   poll_interval: 30
 
-  # Seconds a job can be in 'running' state before it's considered stuck
-  # Adjust based on your longest expected job duration
-  stuck_job_timeout: 3600
+  # Seconds without a worker heartbeat before a running job is considered stuck.
+  # The worker sends a heartbeat every 30 s while a job runs, so this does NOT
+  # depend on file length — it only catches a dead or frozen worker.
+  stuck_job_timeout: 600
+
+  # How often a job may be started automatically (worker crash, stuck job)
+  # before it is marked as error instead of being requeued again.
+  max_attempts: 3
 
   # Hours after which orphaned files in output/staging are removed.
   # These can accumulate if a job fails before its normal cleanup runs.

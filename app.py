@@ -9,26 +9,75 @@ Start:
     uvicorn app:app --host 0.0.0.0 --port 8000
 """
 
+import base64
 import hmac
 import logging
 import os
-import shutil
+import re
 import subprocess
 import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, File, Header, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from jobstore import delete_job, delete_jobs, get_job, get_jobs, init_db, retry_job, submit_job
-from watchfolder import get_batch_config
+from watchfolder import get_batch_config, resolve_batch_outputs
 from transcribe import OUTPUT_DIR, SUPPORTED_EXTENSIONS
-from settings import cfg
+from settings import cfg, normalize_version, update_repo
 
 app = FastAPI(title=f"{cfg.branding.organization} | {cfg.branding.app_name}")
 init_db()
 
+log = logging.getLogger("webgui")
+
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
+WEB_USER       = os.environ.get("WEB_USER", "")
+WEB_PASSWORD   = os.environ.get("WEB_PASSWORD", "")
+MAX_UPLOAD_BYTES = int(cfg.runtime.max_upload_gb * 1024**3)
+
+# Paths that authenticate themselves (shared webhook secret) instead of Basic Auth
+_AUTH_EXEMPT = ("/webhook/",)
+
+
+# ─── Authentication ──────────────────────────────────────────────────────────
+
+if not (WEB_USER and WEB_PASSWORD):
+    log.warning(
+        "WEB_USER / WEB_PASSWORD not set in .env — the web GUI is reachable "
+        "WITHOUT login. Set both to enable HTTP Basic Auth."
+    )
+
+
+def _basic_auth_ok(header: str | None) -> bool:
+    if not header or not header.lower().startswith("basic "):
+        return False
+    try:
+        user, _, password = base64.b64decode(header[6:]).decode("utf-8").partition(":")
+    except Exception:
+        return False
+    return (hmac.compare_digest(user.encode(), WEB_USER.encode())
+            & hmac.compare_digest(password.encode(), WEB_PASSWORD.encode()))
+
+
+@app.middleware("http")
+async def basic_auth(request: Request, call_next):
+    """HTTP Basic Auth for all GUI and API routes (enabled when WEB_USER/WEB_PASSWORD are set)."""
+    if WEB_USER and WEB_PASSWORD and not request.url.path.startswith(_AUTH_EXEMPT):
+        if not _basic_auth_ok(request.headers.get("authorization")):
+            return Response(
+                "Authentication required", status_code=401,
+                headers={"WWW-Authenticate": f'Basic realm="{cfg.branding.app_name}"'},
+            )
+    return await call_next(request)
+
+
+def _safe_filename(name: str | None) -> str:
+    """Strip directory parts and unsafe characters from an uploaded filename."""
+    name = Path((name or "").replace("\\", "/")).name
+    name = re.sub(r"[^\w.\- ()\[\]]+", "_", name, flags=re.UNICODE).strip(" .")
+    stem, suffix = Path(name).stem, Path(name).suffix
+    return (stem[:200] + suffix[:10]) if stem else "upload"
 
 
 # ─── HTML helpers (config-driven) ────────────────────────────────────────────
@@ -100,23 +149,38 @@ def _lang_options() -> str:
 
 @app.post("/transcribe")
 async def upload(file: UploadFile = File(...), language: str = "auto"):
-    ext = Path(file.filename).suffix.lower()
+    filename = _safe_filename(file.filename)
+    ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         return JSONResponse({"error": f"File format '{ext}' is not supported."}, status_code=400)
+    if language != "auto" and not re.fullmatch(r"[a-z]{2,3}", language):
+        return JSONResponse({"error": f"Invalid language code '{language}'."}, status_code=400)
 
     staging = Path(cfg.runtime.output_dir) / "staging"
     staging.mkdir(parents=True, exist_ok=True)
     job_id = str(uuid.uuid4())[:8]
-    staged = staging / f"{job_id}_{file.filename}"
+    staged = staging / f"{job_id}_{filename}"
 
-    with open(str(staged), "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    # Copy in chunks and enforce the size limit (runtime.max_upload_gb)
+    written = 0
+    try:
+        with open(str(staged), "wb") as f:
+            while chunk := file.file.read(8 * 1024 * 1024):
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise ValueError("too large")
+                f.write(chunk)
+    except ValueError:
+        staged.unlink(missing_ok=True)
+        return JSONResponse(
+            {"error": f"File exceeds the upload limit of {cfg.runtime.max_upload_gb:g} GB."},
+            status_code=413)
 
     lang = None if language == "auto" else language
-    submit_job(job_id, filename=file.filename, filepath=str(staged),
+    submit_job(job_id, filename=filename, filepath=str(staged),
                source="upload", language=lang)
 
-    return JSONResponse({"job_id": job_id, "file": file.filename,
+    return JSONResponse({"job_id": job_id, "file": filename,
                          "language": language, "status": "queued"})
 
 
@@ -258,8 +322,11 @@ async def api_system():
     try:
         import urllib.request
         import json as _json
+        repo = update_repo()
+        if not repo:
+            raise RuntimeError("no update repository configured")
         req = urllib.request.Request(
-            "https://api.github.com/repos/siebentausend/studio8-transcription/releases/latest",
+            f"https://api.github.com/repos/{repo}/releases/latest",
             headers={"User-Agent": "transcription-system"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
@@ -269,7 +336,8 @@ async def api_system():
             update_info = {
                 "current": current,
                 "latest": latest,
-                "available": latest != current and latest != "",
+                "available": bool(latest) and
+                             normalize_version(latest) != normalize_version(current),
                 "release_date": data.get("published_at", "")[:10],
                 "release_notes": data.get("body", "")[:300],
                 "release_url": data.get("html_url", ""),
@@ -286,11 +354,15 @@ async def webhook_ingest_complete(
     request: Request,
     x_webhook_secret: str | None = Header(default=None),
 ):
-    if WEBHOOK_SECRET:
-        if not x_webhook_secret:
-            return JSONResponse({"error": "Missing X-Webhook-Secret header"}, status_code=401)
-        if not hmac.compare_digest(x_webhook_secret, WEBHOOK_SECRET):
-            return JSONResponse({"error": "Invalid webhook secret"}, status_code=403)
+    # The webhook is only available with a configured secret — an empty
+    # WEBHOOK_SECRET used to leave the endpoint open to anyone.
+    if not WEBHOOK_SECRET:
+        return JSONResponse({"error": "Webhook disabled — set WEBHOOK_SECRET in .env"},
+                            status_code=503)
+    if not x_webhook_secret:
+        return JSONResponse({"error": "Missing X-Webhook-Secret header"}, status_code=401)
+    if not hmac.compare_digest(x_webhook_secret.encode(), WEBHOOK_SECRET.encode()):
+        return JSONResponse({"error": "Invalid webhook secret"}, status_code=403)
 
     try:
         body = await request.json()
@@ -314,33 +386,25 @@ async def webhook_ingest_complete(
     if not files:
         return JSONResponse({"error": f"No supported media files in: {folder}"}, status_code=422)
 
-    job_id     = str(uuid.uuid4())[:8]
-    priority   = body.get("priority", batch_cfg.get("priority", 7))
-    output_dir = batch_cfg.get("output", cfg.runtime.output_dir)
+    job_id   = str(uuid.uuid4())[:8]
+    priority = body.get("priority", batch_cfg.get("priority", 7))
+    try:
+        priority = max(1, min(100, int(priority)))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "'priority' must be an integer"}, status_code=400)
+    language = body.get("language") or batch_cfg.get("language") or None
+    # Same output handling as the batch poller: 'output' or 'outputs' list
+    output_dir, extra_outputs = resolve_batch_outputs(batch_cfg)
 
     submit_job(job_id, filename=folder_path.name, filepath=str(folder_path),
-               source="watchfolder", priority=priority, mode="batch", output_dir=output_dir)
+               source="watchfolder", priority=priority, mode="batch",
+               output_dir=output_dir, output_dirs=extra_outputs, language=language)
 
     return JSONResponse({"job_id": job_id, "folder": folder,
                          "files": len(files), "priority": priority,
-                         "output_dir": output_dir, "status": "queued"})
-
-
-@app.post("/webhook/debug")
-async def webhook_debug(request: Request):
-    headers = dict(request.headers)
-    try:
-        body = await request.json()
-    except Exception:
-        raw = await request.body()
-        body = raw.decode("utf-8", errors="replace")
-    import json, logging
-    logging.getLogger("webhook.debug").warning(
-        "\n── WEBHOOK DEBUG ──\nHeaders: %s\nBody: %s",
-        json.dumps(headers, indent=2),
-        json.dumps(body, indent=2) if isinstance(body, dict) else body
-    )
-    return JSONResponse({"received": True, "headers": headers, "body": body})
+                         "language": language or "auto",
+                         "output_dir": output_dir, "extra_outputs": extra_outputs,
+                         "status": "queued"})
 
 
 # ─── Upload page (/) ──────────────────────────────────────────────────────────

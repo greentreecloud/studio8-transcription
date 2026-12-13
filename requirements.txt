@@ -4,7 +4,7 @@
 # See SETUP.md for instructions.
 
 # Transcription
-whisperx>=3.1.1
+whisperx>=3.8,<4   # 3.8+ is the first release built on pyannote.audio 4.x
 faster-whisper>=1.0.0
 
 # Web GUI
@@ -20,6 +20,10 @@ ffmpeg-python>=0.2.0
 
 # Configuration
 pyyaml>=6.0
+
+# Diarization — the code uses the pyannote.audio 4.x API
+# (Pipeline.from_pretrained(token=...), output.speaker_diarization)
+pyannote.audio>=4.0.0,<5
 
 # Diarization post-processing
 pandas>=2.0.0

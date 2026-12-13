@@ -13,17 +13,20 @@ Start:
 
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
 import torch
 
-from jobstore import claim_next_job, get_job, init_db, reset_stale_jobs, update_job
+from jobstore import (claim_next_job, get_job, heartbeat, init_db,
+                      reset_stale_jobs, update_job)
 from settings import cfg
 from transcribe import batch_transcribe, transcribe
 
 POLL_INTERVAL = int(os.environ.get("WORKER_POLL", str(cfg.runtime.worker_poll)))
 GPU_SETTLE    = 3   # seconds to wait after each job for VRAM to settle
+HEARTBEAT_INTERVAL = 30   # seconds between worker heartbeats while a job runs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,10 +80,45 @@ def deliver(out: Path, job: dict, filepath: str):
                 log.info(f"Delivered to: {dest}")
         except Exception as e:
             log.error(f"Delivery failed for {dest_dir}: {e}")
+
+
+class Heartbeat:
+    """
+    Background thread that refreshes the job's heartbeat while it runs.
+    The service watchdog only treats a job as stuck when the heartbeat stops,
+    so long files (no progress update for > 1 h during transcription) are no
+    longer requeued in an endless loop.
+    """
+
+    def __init__(self, job_id: str, interval: int = HEARTBEAT_INTERVAL):
+        self.job_id = job_id
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            try:
+                heartbeat(self.job_id)
+            except Exception as e:
+                log.warning(f"Heartbeat failed for [{self.job_id}]: {e}")
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=5)
+        return False
+
+
+def cleanup_gpu():
     """Free all CUDA memory and wait for GPU to settle."""
     try:
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
     except Exception:
         pass
     time.sleep(GPU_SETTLE)
@@ -99,40 +137,43 @@ def process(job: dict):
     # Failsafe: clear GPU memory before every job regardless of previous state
     import gc
     gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
     log.info(f"GPU cleared before job start")
 
     progress = make_progress(job_id)
 
     try:
-        if mode == "batch":
-            if not Path(filepath).is_dir():
-                raise FileNotFoundError(f"Batch folder not found: {filepath}")
+        with Heartbeat(job_id):
+            if mode == "batch":
+                if not Path(filepath).is_dir():
+                    raise FileNotFoundError(f"Batch folder not found: {filepath}")
 
-            if output_dir == "same_as_source":
-                out_path = Path(filepath) / f"{Path(filepath).name}_transcript.txt"
+                if output_dir == "same_as_source":
+                    out_path = Path(filepath) / f"{Path(filepath).name}_transcript.txt"
+                else:
+                    out_path = Path(output_dir) / f"{Path(filepath).name}_transcript.txt"
+
+                out = batch_transcribe(
+                    folder=filepath,
+                    output_path=str(out_path),
+                    progress=progress,
+                    language=language,
+                )
+
             else:
-                out_path = Path(output_dir) / f"{Path(filepath).name}_transcript.txt"
+                if not Path(filepath).exists():
+                    raise FileNotFoundError(f"File not found: {filepath}")
 
-            out = batch_transcribe(
-                folder=filepath,
-                output_path=str(out_path),
-                progress=progress,
-            )
-
-        else:
-            if not Path(filepath).exists():
-                raise FileNotFoundError(f"File not found: {filepath}")
-
-            out_path = Path(output_dir) / f"{Path(filename).stem}_transcript.txt"
-            out = transcribe(
-                filepath,
-                original_name=filename,
-                output_path=str(out_path),
-                progress=progress,
-                language=language,
-            )
+                out_path = Path(output_dir) / f"{Path(filename).stem}_transcript.txt"
+                out = transcribe(
+                    filepath,
+                    original_name=filename,
+                    output_path=str(out_path),
+                    progress=progress,
+                    language=language,
+                )
 
         # Final check: job may have been deleted while last step was running
         if is_cancelled(job_id):
@@ -170,7 +211,7 @@ def process(job: dict):
 
 def run():
     init_db()
-    reset_stale_jobs()
+    reset_stale_jobs(max_attempts=cfg.watchdog.max_attempts)
 
     log.info("Worker started — polling every %ds", POLL_INTERVAL)
     log.info("Exclusive GPU access guaranteed (one job at a time)")

@@ -120,6 +120,28 @@ def get_batch_config(folder_path: str) -> dict | None:
     return None
 
 
+def resolve_batch_outputs(entry: dict) -> tuple[str, list[str]]:
+    """
+    Return (primary_output, extra_outputs) for a batch watchfolder entry.
+    Supports both 'output' (single path) and 'outputs' (list).
+    Shared by the batch poller and the ingest webhook in app.py.
+    """
+    raw_outputs = entry.get("outputs") or []
+    if isinstance(raw_outputs, str):
+        raw_outputs = [raw_outputs]
+    if not raw_outputs and entry.get("output"):
+        raw_outputs = [entry["output"]]
+    if not raw_outputs:
+        raw_outputs = [cfg.runtime.output_dir]
+    return raw_outputs[0], list(raw_outputs[1:])
+
+
+def batch_transcript_path(card_folder: Path, primary_output: str) -> Path:
+    """Where the worker writes the combined transcript for a card folder."""
+    base = card_folder if primary_output == "same_as_source" else Path(primary_output)
+    return base / f"{card_folder.name}_transcript.txt"
+
+
 # ─── File settle tracking ─────────────────────────────────────────────────────
 
 class PendingFiles:
@@ -287,20 +309,23 @@ class BatchModePoller:
 
         self.submitted.add(key)
 
+        primary_output, extra_outputs = resolve_batch_outputs(self.config)
+        raw_outputs = [primary_output, *extra_outputs]
+
+        # Skip if the combined transcript already exists — the submitted set is
+        # in-memory only, so without this check every card whose marker is kept
+        # (delete_done_file: false) would be transcribed again after a restart.
+        expected = batch_transcript_path(card_folder, primary_output)
+        if expected.exists():
+            log.info(
+                f"[{self.config['name']}] Skipping '{folder_name}' "
+                f"(transcript exists: {expected})"
+            )
+            return
+
         job_id     = str(uuid.uuid4())[:8]
         priority   = self.config.get("priority", 7)
         language   = self.config.get("language") or None
-
-        # Support both 'output' (singular) and 'outputs' (list)
-        raw_outputs = self.config.get("outputs") or []
-        if not raw_outputs and self.config.get("output"):
-            raw_outputs = [self.config["output"]]
-        if not raw_outputs:
-            raw_outputs = [cfg.runtime.output_dir]
-
-        # Primary output_dir is the first entry
-        primary_output = raw_outputs[0]
-        extra_outputs  = raw_outputs[1:]
 
         submit_job(
             job_id,

@@ -65,7 +65,7 @@ sudo chown $USER:$USER /opt/transcription
 
 Clone the repository:
 ```bash
-git clone https://github.com/siebentausend/studio8-transcription.git /opt/transcription
+git clone https://github.com/greentreecloud/studio8-transcription.git /opt/transcription
 ```
 
 Create required subdirectories:
@@ -94,7 +94,7 @@ source venv/bin/activate
 Install PyTorch with CUDA first (match your CUDA version — check with `nvidia-smi`):
 ```bash
 # For CUDA 12.6/12.8 (driver 520+):
-pip install torch torchvision torchaudio \
+pip install "torch==2.8.*" "torchvision==0.23.*" "torchaudio==2.8.*" \
     --index-url https://download.pytorch.org/whl/cu126
 ```
 
@@ -133,7 +133,13 @@ Contents — **secrets only**, everything else is in `config.yaml`:
 ```
 HF_TOKEN=hf_YourTokenHere
 WEBHOOK_SECRET=choose-a-strong-secret
+WEB_USER=admin
+WEB_PASSWORD=choose-a-strong-password
 ```
+
+- `WEB_USER` / `WEB_PASSWORD` enable a login (HTTP Basic Auth) for the web GUI.
+  Without them the GUI is open to everyone on the network.
+- The ingest webhook only works when `WEBHOOK_SECRET` is set.
 
 Secure it:
 ```bash
@@ -168,7 +174,8 @@ model:
 
 watchdog:
   poll_interval: 30
-  stuck_job_timeout: 3600
+  stuck_job_timeout: 600    # seconds without worker heartbeat
+  max_attempts: 3
 
 priority:
   manual_upload: 10
@@ -479,10 +486,10 @@ python transcribe.py /path/to/file.mxf
 - **VRAM:** large-v3 needs ~6 GB VRAM. Use `large-v3-turbo` (~3 GB) in `config.yaml` if needed
 - **CIFS polling:** Batch-mode and CIFS single-mode watchfolders use polling (configurable via `BATCH_POLL_INTERVAL`). Set `poll: true` per entry in `watchfolders.yaml` for single-mode CIFS folders.
 - **Priority:** Manual uploads always take precedence over watchfolder jobs by default (configurable in `config.yaml`)
-- **Language:** Auto-detected per file using a two-pass approach — first pass detects language, second pass transcribes with `task="transcribe"` to prevent silent translation to English. Override per upload in the GUI, per watchfolder entry in `watchfolders.yaml`, or globally via `default_language` in `config.yaml`
+- **Language:** Auto-detected per file from the first 30 seconds of audio, then transcribed with `task="transcribe"` to prevent silent translation to English. Override per upload in the GUI, per watchfolder entry in `watchfolders.yaml`, or globally via `default_language` in `config.yaml`
 - **Multi-delivery:** Use `outputs` (list) instead of `output` (single) in `watchfolders.yaml` to deliver transcripts to multiple destinations simultaneously
 - **Retry:** Failed jobs can be retried via the ↺ button in the Queue GUI. Maximum retries configurable via `priority.max_retries` in `config.yaml`
-- **Watchdog:** Monitors all services every 30 seconds by default. Stuck jobs (running longer than `stuck_job_timeout`) are automatically requeued. Logs to `/var/log/transcription_watchdog.log`
+- **Watchdog:** Monitors all services every 30 seconds by default. The worker sends a heartbeat every 30 s while a job runs; a job whose heartbeat stops for `stuck_job_timeout` seconds is requeued — up to `max_attempts` times, then it is marked as error. Logs to `/var/log/transcription_watchdog.log`
 - **HF_TOKEN:** Required for diarization. The token is checked on every model load (pyannote behaviour) but no data leaves the server after the initial model download
 - **Large files:** Files larger than `runtime.staging_copy_max_gb` (default 5 GB) are referenced directly from their source path instead of being copied into staging — prevents the watchfolder from stalling on multi-GB media over a network share
 - **Compute type:** Set `model.compute_type` to `float32` if you see "Requested int8/float16 compute type not supported" errors — common on older GPUs like the Quadro M-series (Maxwell architecture)

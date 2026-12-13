@@ -4,8 +4,14 @@
 # Updates the system to the latest GitHub release with automatic backup.
 #
 # Usage:
-#   sudo ./update.sh              # Update to latest release
+#   ./update.sh --dryrun          # Preview (no root required)
+#   sudo ./update.sh              # Update to latest release (or branch head)
 #   sudo ./update.sh --rollback   # Restore previous backup
+#
+# The GitHub repository is taken from runtime.update_repo in config.yaml,
+# or — if empty — from the git remote "origin" of $INSTALL_DIR.
+# If the repository has no releases, the script updates to the newest
+# commit of runtime.update_branch instead.
 # ─────────────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -13,16 +19,19 @@ set -euo pipefail
 INSTALL_DIR="/opt/transcription"
 BACKUP_DIR="/opt/transcription_backup"
 LOG_FILE="/var/log/transcription_update.log"
-REPO="siebentausend/studio8-transcription"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; AMBER='\033[0;33m'
 BLUE='\033[0;34m'; BOLD='\033[1m'; RESET='\033[0m'
 CYAN='\033[0;36m'
 
-log()     { echo -e "${BLUE}▶${RESET} $*" | tee -a "$LOG_FILE"; }
-ok()      { echo -e "${GREEN}✓${RESET} $*" | tee -a "$LOG_FILE"; }
-warn()    { echo -e "${AMBER}⚠${RESET} $*" | tee -a "$LOG_FILE"; }
-fail()    { echo -e "${RED}✗ ERROR:${RESET} $*" | tee -a "$LOG_FILE"; exit 1; }
+# Write to the log file only when it is writable (dry-run works without root;
+# previously tee failed there and set -o pipefail aborted the script)
+_out()    { if [[ -w "$LOG_FILE" ]]; then echo -e "$*" | tee -a "$LOG_FILE"; else echo -e "$*"; fi; }
+log()     { _out "${BLUE}▶${RESET} $*"; }
+ok()      { _out "${GREEN}✓${RESET} $*"; }
+warn()    { _out "${AMBER}⚠${RESET} $*"; }
+fail()    { _out "${RED}✗ ERROR:${RESET} $*"; exit 1; }
+norm()    { local v="${1//[[:space:]]/}"; echo "${v#[vV]}"; }
 drylog()  { echo -e "${CYAN}  [dry-run]${RESET} $*"; }
 
 # Parse arguments
@@ -35,17 +44,27 @@ for arg in "$@"; do
     esac
 done
 
-# Read update_branch from config.yaml
-UPDATE_BRANCH="main"
-if command -v python3 &>/dev/null && [[ -f "$INSTALL_DIR/config.yaml" ]]; then
-    UPDATE_BRANCH=$(python3 -c "
-import yaml, sys
+# Read update_branch / update_repo from config.yaml
+read_cfg() {  # $1 = key under runtime, $2 = default
+    local value=""
+    if command -v python3 &>/dev/null && [[ -f "$INSTALL_DIR/config.yaml" ]]; then
+        value=$(python3 - "$INSTALL_DIR/config.yaml" "$1" <<'PY' 2>/dev/null || true
+import sys, yaml
 try:
-    cfg = yaml.safe_load(open('$INSTALL_DIR/config.yaml'))
-    print(cfg.get('runtime', {}).get('update_branch', 'main'))
+    cfg = yaml.safe_load(open(sys.argv[1])) or {}
+    print((cfg.get("runtime") or {}).get(sys.argv[2]) or "")
 except Exception:
-    print('main')
-" 2>/dev/null || echo "main")
+    print("")
+PY
+)
+    fi
+    echo "${value:-$2}"
+}
+UPDATE_BRANCH=$(read_cfg update_branch main)
+REPO=$(read_cfg update_repo "")
+if [[ -z "$REPO" ]]; then
+    ORIGIN_URL=$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null || true)
+    REPO=$(echo "$ORIGIN_URL" | sed -nE 's#.*github\.com[:/]([^/]+/[^/]+)$#\1#p' | sed -E 's#\.git/?$##; s#/$##')
 fi
 
 # ── Preflight ─────────────────────────────────────────────────────────────────
@@ -116,29 +135,53 @@ if $DRYRUN; then
     echo ""
 fi
 
+[[ -n "$REPO" ]] || fail "Could not determine GitHub repository — set runtime.update_repo in config.yaml"
+
 CURRENT_VERSION=$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || echo "unknown")
+log "Repository:      $REPO"
 log "Current version: $CURRENT_VERSION"
 log "Update branch:   $UPDATE_BRANCH"
 
 # Fetch latest release from GitHub API
 log "Checking GitHub for latest release…"
-RELEASE_JSON=$(curl -sf "https://api.github.com/repos/$REPO/releases/latest" || true)
+HTTP_CODE=$(curl -s -o /tmp/transcription_release.json -w '%{http_code}' \
+    "https://api.github.com/repos/$REPO/releases/latest" || echo "000")
+RELEASE_JSON=$(cat /tmp/transcription_release.json 2>/dev/null || true)
+rm -f /tmp/transcription_release.json
 
-if [[ -z "$RELEASE_JSON" ]]; then
-    fail "Could not reach GitHub API — check internet connection"
+UPDATE_MODE="release"
+if [[ "$HTTP_CODE" == "404" ]]; then
+    # Repository has no releases — follow the configured branch instead
+    UPDATE_MODE="branch"
+elif [[ "$HTTP_CODE" != "200" || -z "$RELEASE_JSON" ]]; then
+    fail "Could not reach GitHub API (HTTP $HTTP_CODE) — check internet connection"
 fi
 
-LATEST_VERSION=$(echo "$RELEASE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])" 2>/dev/null || echo "")
-RELEASE_NOTES=$(echo "$RELEASE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin).get('body','')[:500])" 2>/dev/null || echo "")
-RELEASE_DATE=$(echo "$RELEASE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['published_at'][:10])" 2>/dev/null || echo "")
+if [[ "$UPDATE_MODE" == "release" ]]; then
+    LATEST_VERSION=$(echo "$RELEASE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])" 2>/dev/null || echo "")
+    RELEASE_NOTES=$(echo "$RELEASE_JSON" | python3 -c "import sys,json; print((json.load(sys.stdin).get('body') or '')[:500])" 2>/dev/null || echo "")
+    RELEASE_DATE=$(echo "$RELEASE_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['published_at'][:10])" 2>/dev/null || echo "")
 
-[[ -n "$LATEST_VERSION" ]] || fail "Could not parse latest release from GitHub"
+    [[ -n "$LATEST_VERSION" ]] || fail "Could not parse latest release from GitHub"
+    log "Latest release:  $LATEST_VERSION ($RELEASE_DATE)"
 
-log "Latest release:  $LATEST_VERSION ($RELEASE_DATE)"
-
-if [[ "$CURRENT_VERSION" == "$LATEST_VERSION" ]]; then
-    ok "Already on the latest version ($CURRENT_VERSION) — nothing to do."
-    exit 0
+    # Compare without a leading "v" — VERSION may say v1.0.1, the tag 1.0.1
+    if [[ "$(norm "$CURRENT_VERSION")" == "$(norm "$LATEST_VERSION")" ]]; then
+        ok "Already on the latest version ($CURRENT_VERSION) — nothing to do."
+        exit 0
+    fi
+else
+    warn "No releases published for $REPO — updating to the head of branch '$UPDATE_BRANCH'"
+    LOCAL_SHA=$(git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || echo "")
+    REMOTE_SHA=$(git -C "$INSTALL_DIR" ls-remote origin "refs/heads/$UPDATE_BRANCH" 2>/dev/null | cut -f1)
+    [[ -n "$REMOTE_SHA" ]] || fail "Branch '$UPDATE_BRANCH' not found on origin"
+    if [[ "$LOCAL_SHA" == "$REMOTE_SHA" ]]; then
+        ok "Already on the newest commit of '$UPDATE_BRANCH' (${LOCAL_SHA:0:7}) — nothing to do."
+        exit 0
+    fi
+    LATEST_VERSION="$UPDATE_BRANCH@${REMOTE_SHA:0:7}"
+    RELEASE_NOTES=""
+    log "Branch head:     ${REMOTE_SHA:0:7} (local: ${LOCAL_SHA:0:7})"
 fi
 
 echo ""
@@ -154,7 +197,11 @@ if $DRYRUN; then
     echo -e "${CYAN}${BOLD}Dry-run summary — what would happen:${RESET}"
     drylog "Create backup: $INSTALL_DIR → $BACKUP_DIR"
     drylog "Stop services: transcription-worker, transcription-watchfolder, transcription-webgui, transcription-watchdog"
-    drylog "Run: git fetch --tags && git checkout $LATEST_VERSION (branch: $UPDATE_BRANCH)"
+    if [[ "$UPDATE_MODE" == "release" ]]; then
+        drylog "Run: git fetch --tags && git checkout $LATEST_VERSION"
+    else
+        drylog "Run: git checkout $UPDATE_BRANCH && git pull --ff-only origin $UPDATE_BRANCH"
+    fi
     drylog "Run: pip install -r requirements.txt"
     drylog "Start services"
     echo ""
@@ -183,8 +230,14 @@ ok "Services stopped"
 # ── Pull update ───────────────────────────────────────────────────────────────
 log "Pulling $LATEST_VERSION from GitHub (branch: $UPDATE_BRANCH)…"
 cd "$INSTALL_DIR"
-git fetch --tags
-git checkout "$LATEST_VERSION" 2>/dev/null || git pull origin "$UPDATE_BRANCH"
+if [[ "$UPDATE_MODE" == "release" ]]; then
+    git fetch --tags origin
+    git checkout "$LATEST_VERSION" 2>/dev/null || fail "Could not check out $LATEST_VERSION"
+else
+    git fetch origin "$UPDATE_BRANCH"
+    git checkout "$UPDATE_BRANCH"
+    git pull --ff-only origin "$UPDATE_BRANCH" || fail "Fast-forward pull failed — local changes in $INSTALL_DIR?"
+fi
 
 ok "Code updated to $LATEST_VERSION"
 

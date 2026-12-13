@@ -2,7 +2,7 @@
 service_watchdog.py
 ───────────────────
 Monitors all three transcription services and restarts them if they fail.
-Also detects stuck worker jobs (running for too long without progress).
+Also detects stuck worker jobs (no worker heartbeat for stuck_job_timeout s).
 Also watches config files for changes — waits for any running job to finish
 before restarting affected services.
 
@@ -18,12 +18,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from jobstore import get_jobs, update_job
+from jobstore import get_jobs, requeue_or_fail
 from settings import cfg
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 POLL_INTERVAL     = cfg.watchdog.poll_interval
 STUCK_JOB_TIMEOUT = cfg.watchdog.stuck_job_timeout
+MAX_ATTEMPTS      = cfg.watchdog.max_attempts
 LOG_FILE          = "/var/log/transcription_watchdog.log"
 INSTALL_DIR       = Path(__file__).parent
 
@@ -170,8 +171,12 @@ def check_config_changes(last_mtimes: dict) -> dict:
 
 def check_stuck_jobs():
     """
-    Detect jobs stuck in 'running' state for too long.
-    Requeues them and restarts the worker.
+    Detect jobs in 'running' state whose worker heartbeat has stopped.
+    Requeues them (or marks them as error after watchdog.max_attempts
+    attempts) and restarts the worker.
+
+    The worker refreshes heartbeat_at every 30 s while a job runs, so long
+    files are no longer mistaken for stuck jobs.
     """
     try:
         jobs = get_jobs(100)
@@ -184,24 +189,24 @@ def check_stuck_jobs():
         if job.get("status") != "running":
             continue
 
-        updated_at_str = job.get("updated_at", "")
-        if not updated_at_str:
-            continue
-
+        # Newest sign of life: heartbeat or last progress update
+        stamps = [job.get("heartbeat_at") or "", job.get("updated_at") or ""]
         try:
-            updated_at = datetime.fromisoformat(updated_at_str)
+            last_seen = max(datetime.fromisoformat(s) for s in stamps if s)
         except ValueError:
             continue
 
-        age = (now - updated_at).total_seconds()
+        age = (now - last_seen).total_seconds()
         if age > STUCK_JOB_TIMEOUT:
             log.warning(
-                f"Job '{job['filename']}' [{job['id']}] has been running for "
-                f"{int(age/60)} minutes — requeuing and restarting worker"
+                f"Job '{job['filename']}' [{job['id']}] has had no worker heartbeat "
+                f"for {int(age/60)} minutes — restarting worker"
             )
             try:
-                update_job(job["id"], "queued", step=0, total=5,
-                           message="Requeued by watchdog after timeout")
+                new_status = requeue_or_fail(
+                    job["id"], "Stuck (no worker heartbeat)", MAX_ATTEMPTS)
+                if new_status == "error":
+                    log.error(f"Job [{job['id']}] reached {MAX_ATTEMPTS} attempts — marked as error")
                 restart_service("transcription-worker", reason="stuck job detected")
             except Exception as e:
                 log.error(f"Could not requeue stuck job [{job['id']}]: {e}")
@@ -268,7 +273,7 @@ def run():
     log.info(f"Watchdog started — checking every {POLL_INTERVAL}s")
     log.info(f"Monitoring services: {', '.join(SERVICES)}")
     log.info(f"Monitoring config files: {', '.join(p.name for p in CONFIG_FILES)}")
-    log.info(f"Stuck job timeout: {STUCK_JOB_TIMEOUT}s ({STUCK_JOB_TIMEOUT//60} min)")
+    log.info(f"Stuck job timeout: {STUCK_JOB_TIMEOUT}s without heartbeat, max {MAX_ATTEMPTS} attempts")
     log.info(f"Staging cleanup: files older than {STAGING_MAX_AGE//3600}h in {STAGING_DIR}")
 
     # Record initial mtimes — changes are only detected after first poll
