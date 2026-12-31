@@ -484,7 +484,7 @@ python transcribe.py /path/to/file.mxf
 
 - **First run:** Whisper large-v3 downloads ~3 GB on first use (cached permanently)
 - **VRAM:** large-v3 needs ~6 GB VRAM. Use `large-v3-turbo` (~3 GB) in `config.yaml` if needed
-- **CIFS polling:** Batch-mode and CIFS single-mode watchfolders use polling (configurable via `BATCH_POLL_INTERVAL`). Set `poll: true` per entry in `watchfolders.yaml` for single-mode CIFS folders.
+- **CIFS polling:** Batch-mode and CIFS single-mode watchfolders use polling. The interval is `runtime.batch_poll_interval` in `config.yaml` (default 10 s); a single-mode entry can override it with its own `poll_interval`. Set `poll: true` per entry in `watchfolders.yaml` for single-mode CIFS folders.
 - **Priority:** Manual uploads always take precedence over watchfolder jobs by default (configurable in `config.yaml`)
 - **Language:** Auto-detected per file from the first 30 seconds of audio, then transcribed with `task="transcribe"` to prevent silent translation to English. Override per upload in the GUI, per watchfolder entry in `watchfolders.yaml`, or globally via `default_language` in `config.yaml`
 - **Multi-delivery:** Use `outputs` (list) instead of `output` (single) in `watchfolders.yaml` to deliver transcripts to multiple destinations simultaneously

@@ -385,7 +385,7 @@ class SingleModePoller:
 
     Configure per entry in watchfolders.yaml:
         poll: true
-        poll_interval: 10   # optional, defaults to BATCH_POLL_INTERVAL env var
+        poll_interval: 10   # optional, defaults to runtime.batch_poll_interval
     """
 
     def __init__(self, config: dict, poll_interval: int = 10):
@@ -518,10 +518,10 @@ def run():
                 h.process_settled()
 
             # Polling-based handlers: scan on interval
-            if tick % poll_interval == 0:
-                for p in single_pollers:
-                    p.scan()
-                for p in batch_pollers:
+            # Each poller uses its own interval (single-mode entries may set
+            # poll_interval; previously the global interval was always used)
+            for p in single_pollers + batch_pollers:
+                if tick % max(1, int(p.poll_interval)) == 0:
                     p.scan()
 
     except KeyboardInterrupt:

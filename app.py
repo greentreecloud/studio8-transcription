@@ -286,6 +286,7 @@ async def api_system():
         "worker":      svc_status("transcription-worker"),
         "watchfolder": svc_status("transcription-watchfolder"),
         "webgui":      svc_status("transcription-webgui"),
+        "watchdog":    svc_status("transcription-watchdog"),
     }
 
     gpu = {}
@@ -791,7 +792,7 @@ def make_system_html() -> str:
 </main>
 {_footer()}
 <script>
-const SVC_NAMES={{worker:'Worker (GPU)',watchfolder:'Watchfolder',webgui:'Web GUI'}};
+const SVC_NAMES={{worker:'Worker (GPU)',watchfolder:'Watchfolder',webgui:'Web GUI',watchdog:'Watchdog'}};
 
 async function refresh(){{
   let d;try{{const r=await fetch('/api/system');d=await r.json();}}catch(e){{return;}}

@@ -20,6 +20,9 @@ watchfolders:
     priority: 5
     enabled: true
     # language: "en"             # optional: force language instead of auto-detect
+    # poll: true                 # optional: poll instead of inotify (needed for CIFS/NFS)
+    # poll_interval: 10          # optional with poll: seconds between scans
+                                 #   (default: runtime.batch_poll_interval in config.yaml)
 
   # ── Mode: batch ───────────────────────────────────────────────────────────
   # All clips in a card folder → one combined transcript.
@@ -48,4 +51,8 @@ watchfolders:
     enabled: true
     done_extension: ".done"
     delete_done_file: true
+    # subfolder_glob: "*_Card*"  # optional: only card folders matching this pattern
+                                 #   are accepted by the ingest webhook (default "*")
+    # Note: a card whose combined transcript already exists is skipped.
+    #   Delete the transcript to transcribe the card again.
     # language: "de"             # optional: force language instead of auto-detect

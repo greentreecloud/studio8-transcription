@@ -70,6 +70,9 @@ Bug-fix and hardening release. Read **Upgrade notes** before updating.
   `runtime.update_repo` or, if that is empty, from the git remote `origin`.
   If the repository has no releases, `update.sh` updates to the newest
   commit of `runtime.update_branch` (fast-forward only).
+- **Per-entry `poll_interval`** for single-mode polling watchfolders is now
+  honoured. Before, every poller used the global interval.
+- **Status page** (`/system`) also shows the watchdog service.
 - **Version comparison.** `VERSION`, `config.yaml` and release tags are compared
   without a leading `v`, so `v1.0.1` and `1.0.1` count as the same version.
 
@@ -82,7 +85,9 @@ Bug-fix and hardening release. Read **Upgrade notes** before updating.
   code uses the pyannote 4 API, which whisperx 3.5–3.7 does not install.
   SETUP.md pins the matching PyTorch 2.8.
 - Docs: removed references to the deleted `install.sh`, updated clone URLs,
-  documented the new settings.
+  documented the new settings, replaced the outdated `BATCH_POLL_INTERVAL`
+  env var with `runtime.batch_poll_interval`, and documented `poll`,
+  `poll_interval` and `subfolder_glob` in `watchfolders.yaml.example`.
 - Added `tests/smoke_test.py`, which runs without a GPU.
 
 ### New settings
